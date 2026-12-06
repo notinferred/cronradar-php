@@ -217,26 +217,32 @@ class CronRadar
     }
 
     /**
-     * Reconcile the complete set of monitors for a source in a single request.
+     * Reconcile the complete set of monitors for a source.
      * Extensions call this on boot and periodically to declare every discovered job
      * (the authoritative set), so dead-man coverage exists before a job ever runs.
+     * A set with a missing or invalid key or schedule is not sent, because CronRadar
+     * would pause the monitors of the jobs left out. A set of more than 1,000 monitors
+     * is sent as one reconcile in parts, which CronRadar applies once every part arrives.
      *
      * @param array $monitors List of ['key' => ..., 'schedule' => ..., 'name' => ?, 'gracePeriod' => ?]
      * @param string|null $source Source framework (e.g., "laravel"). Auto-detected if null.
      * @param string|null $version Extension version reported to the server.
-     * @return void
+     * @return bool True only when CronRadar accepted every request of the sync; never throws.
      */
     public static function syncMonitors(
         array $monitors,
         ?string $source = null,
         ?string $version = null
-    ): void {
+    ): bool {
         try {
             $payloadMonitors = [];
+            $rejected = 0;
             foreach ($monitors as $m) {
-                $key = $m['key'] ?? null;
-                $schedule = $m['schedule'] ?? null;
-                if (empty($key) || empty($schedule) || !Constants::isValidMonitorKey($key)) {
+                $key = is_array($m) ? ($m['key'] ?? null) : null;
+                $schedule = is_array($m) ? ($m['schedule'] ?? null) : null;
+                if (!is_string($key) || !is_string($schedule) || trim($schedule) === ''
+                    || !Constants::isValidMonitorKey($key)) {
+                    $rejected++;
                     continue;
                 }
                 $payloadMonitors[] = [
@@ -247,47 +253,79 @@ class CronRadar
                 ];
             }
 
+            if ($rejected > 0) {
+                error_log("[CronRadar] Reconciliation skipped: {$rejected} discovered monitor(s) had a missing or invalid key or schedule. Fix them; no existing monitors were changed.");
+                return false;
+            }
+
+            $count = count($payloadMonitors);
             $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
             if (empty($apiKey)) {
-                $count = count($payloadMonitors);
                 error_log("[CronRadar] Warning: CRONRADAR_API_KEY environment variable not set. {$count} monitor(s) will not be synced.");
-                return;
+                return false;
             }
 
             $source = $source ?? self::detectSource();
 
-            $syncRequest = [
-                'source' => $source,
-                'version' => $version ?? '0.1.0',
-                'mode' => 'reconcile',
-                'monitors' => $payloadMonitors,
-            ];
-
-            $url = Constants::BASE_URL . '/api/v1/sync';
-
-            $ch = curl_init($url);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($syncRequest));
-            curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                'Content-Type: application/json',
-                'Authorization: Basic ' . base64_encode($apiKey . ':')
-            ]);
-            curl_setopt($ch, CURLOPT_TIMEOUT, Constants::DEFAULT_TIMEOUT_SECONDS);
-
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-
-            $count = count($payloadMonitors);
-            if ($httpCode >= 200 && $httpCode < 300) {
-                error_log("[CronRadar] Reconciled {$count} monitor(s) for source '{$source}'.");
-            } else {
-                error_log("[CronRadar] Failed to reconcile monitors for source '{$source}': HTTP {$httpCode}");
+            $chunks = array_chunk($payloadMonitors, Constants::MAX_SYNC_MONITORS) ?: [[]];
+            $parts = count($chunks);
+            if ($parts > Constants::MAX_SYNC_PARTS) {
+                $limit = Constants::MAX_SYNC_PARTS * Constants::MAX_SYNC_MONITORS;
+                error_log("[CronRadar] Reconciliation skipped: {$count} monitors exceed the {$limit} one reconcile can carry. No existing monitors were changed.");
+                return false;
             }
+
+            // CronRadar pauses removed jobs only once every part of a sync has arrived, so a
+            // part that fails here leaves every monitor as it was until the next sync.
+            $syncId = $parts > 1 ? bin2hex(random_bytes(16)) : null;
+            foreach ($chunks as $index => $chunk) {
+                $syncRequest = [
+                    'source' => $source,
+                    'version' => $version ?? '0.1.0',
+                    'mode' => 'reconcile',
+                    'monitors' => $chunk,
+                ];
+                if ($syncId !== null) {
+                    $syncRequest['syncId'] = $syncId;
+                    $syncRequest['part'] = $index + 1;
+                    $syncRequest['parts'] = $parts;
+                }
+
+                $httpCode = static::postSync($syncRequest, $apiKey);
+                if ($httpCode < 200 || $httpCode >= 300) {
+                    $where = $syncId !== null ? ' on part ' . ($index + 1) . " of {$parts}; no monitors were paused" : '';
+                    error_log("[CronRadar] Failed to reconcile monitors for source '{$source}': HTTP {$httpCode}{$where}.");
+                    return false;
+                }
+            }
+
+            error_log("[CronRadar] Reconciled {$count} monitor(s) for source '{$source}'.");
+            return true;
         } catch (\Throwable $e) {
             error_log("[CronRadar] Error reconciling monitors: {$e->getMessage()}");
             // Never throw - protect user's application
+            return false;
         }
+    }
+
+    /**
+     * Post one sync request. Tests override it to record requests instead of sending them.
+     *
+     * @return int The HTTP status, or 0 when no response arrived.
+     */
+    protected static function postSync(array $syncRequest, string $apiKey): int
+    {
+        $ch = curl_init(Constants::BASE_URL . '/api/v1/sync');
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($syncRequest));
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Content-Type: application/json',
+            'Authorization: Basic ' . base64_encode($apiKey . ':')
+        ]);
+        curl_setopt($ch, CURLOPT_TIMEOUT, Constants::DEFAULT_TIMEOUT_SECONDS);
+        curl_exec($ch);
+        return (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     }
 
     /**
