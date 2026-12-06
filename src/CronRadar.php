@@ -278,6 +278,7 @@ class CronRadar
             // CronRadar pauses removed jobs only once every part of a sync has arrived, so a
             // part that fails here leaves every monitor as it was until the next sync.
             $syncId = $parts > 1 ? bin2hex(random_bytes(16)) : null;
+            $waited = 0;
             foreach ($chunks as $index => $chunk) {
                 $syncRequest = [
                     'source' => $source,
@@ -294,7 +295,17 @@ class CronRadar
                     $syncRequest['parts'] = $parts;
                 }
 
-                $httpCode = static::postSync($syncRequest, $apiKey);
+                while (true) {
+                    [$httpCode, $retryAfter] = static::postSync($syncRequest, $apiKey);
+                    $mayWait = $syncId !== null && $httpCode === 429 && $retryAfter !== null && $retryAfter > 0
+                        && $waited + $retryAfter <= Constants::MAX_SYNC_RETRY_WAIT_SECONDS;
+                    if (!$mayWait) {
+                        break;
+                    }
+                    error_log('[CronRadar] Rate limited on part ' . ($index + 1) . " of {$parts}; retrying in {$retryAfter} s.");
+                    $waited += $retryAfter;
+                    static::wait($retryAfter);
+                }
                 if ($httpCode < 200 || $httpCode >= 300) {
                     $where = $syncId !== null ? ' on part ' . ($index + 1) . " of {$parts}; no monitors were paused" : '';
                     error_log("[CronRadar] Failed to reconcile monitors for source '{$source}': HTTP {$httpCode}{$where}.");
@@ -314,10 +325,12 @@ class CronRadar
     /**
      * Post one sync request. Tests override it to record requests instead of sending them.
      *
-     * @return int The HTTP status, or 0 when no response arrived.
+     * @return array{0: int, 1: int|null} The HTTP status, or 0 when no response arrived, and
+     *     the Retry-After delay in seconds when the response gave one.
      */
-    protected static function postSync(array $syncRequest, string $apiKey): int
+    protected static function postSync(array $syncRequest, string $apiKey): array
     {
+        $retryAfter = null;
         $ch = curl_init(Constants::BASE_URL . '/api/v1/sync');
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_POST, true);
@@ -327,8 +340,20 @@ class CronRadar
             'Authorization: Basic ' . base64_encode($apiKey . ':')
         ]);
         curl_setopt($ch, CURLOPT_TIMEOUT, Constants::DEFAULT_TIMEOUT_SECONDS);
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, string $header) use (&$retryAfter): int {
+            if (preg_match('/^Retry-After:\s*(\d+)\s*$/i', $header, $match)) {
+                $retryAfter = (int) $match[1];
+            }
+            return strlen($header);
+        });
         curl_exec($ch);
-        return (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        return [(int) curl_getinfo($ch, CURLINFO_HTTP_CODE), $retryAfter];
+    }
+
+    /** Wait between rate-limited sync requests. Tests override it to record the delay instead. */
+    protected static function wait(int $seconds): void
+    {
+        sleep($seconds);
     }
 
     /**

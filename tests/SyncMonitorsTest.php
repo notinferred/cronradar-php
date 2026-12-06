@@ -19,6 +19,7 @@ class SyncMonitorsTest extends TestCase
         ini_set('error_log', $this->errorLogFile);
         RecordingCronRadar::$requests = [];
         RecordingCronRadar::$statuses = [];
+        RecordingCronRadar::$waits = [];
     }
 
     protected function tearDown(): void
@@ -86,6 +87,36 @@ class SyncMonitorsTest extends TestCase
 
         $this->assertCount(2, RecordingCronRadar::$requests);
         $this->assertStringContainsString('HTTP 429 on part 2 of 3', file_get_contents($this->errorLogFile));
+    }
+
+    public function testRateLimitedPartIsResentAfterItsRetryAfter(): void
+    {
+        RecordingCronRadar::$statuses = [200, [429, 20]];
+
+        $this->assertTrue(RecordingCronRadar::syncMonitors(self::monitors(2500), 'laravel'));
+
+        $this->assertSame([20], RecordingCronRadar::$waits);
+        $this->assertSame([1, 2, 2, 3], array_column(RecordingCronRadar::$requests, 'part'));
+    }
+
+    public function testRateLimitWaitsBeyondTheBudgetStopTheSync(): void
+    {
+        RecordingCronRadar::$statuses = [[429, 60], [429, 50], [429, 30]];
+
+        $this->assertFalse(RecordingCronRadar::syncMonitors(self::monitors(2500), 'laravel'));
+
+        $this->assertSame([60, 50], RecordingCronRadar::$waits);
+        $this->assertCount(3, RecordingCronRadar::$requests);
+    }
+
+    public function testRateLimitedSingleRequestIsNotRetried(): void
+    {
+        RecordingCronRadar::$statuses = [[429, 20]];
+
+        $this->assertFalse(RecordingCronRadar::syncMonitors(self::monitors(3), 'laravel'));
+
+        $this->assertSame([], RecordingCronRadar::$waits);
+        $this->assertCount(1, RecordingCronRadar::$requests);
     }
 
     public function testRejectedSingleRequestReportsFailure(): void
