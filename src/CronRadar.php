@@ -286,6 +286,9 @@ class CronRadar
                     'monitors' => $chunk,
                 ];
                 if ($syncId !== null) {
+                    // A server without multi-part support upserts this mode instead of reading
+                    // the part as the whole registry.
+                    $syncRequest['mode'] = 'reconcile-part';
                     $syncRequest['syncId'] = $syncId;
                     $syncRequest['part'] = $index + 1;
                     $syncRequest['parts'] = $parts;

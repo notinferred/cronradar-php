@@ -63,7 +63,7 @@ class SyncMonitorsTest extends TestCase
         $this->assertSame([1000, 1000, 500], array_map(fn ($r) => count($r['monitors']), $requests));
         $this->assertSame([1, 2, 3], array_column($requests, 'part'));
         $this->assertSame([3, 3, 3], array_column($requests, 'parts'));
-        $this->assertSame(['reconcile'], array_values(array_unique(array_column($requests, 'mode'))));
+        $this->assertSame(['reconcile-part'], array_values(array_unique(array_column($requests, 'mode'))));
         $this->assertCount(1, array_unique(array_column($requests, 'syncId')));
         $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $requests[0]['syncId']);
         $keys = array_merge(...array_map(fn ($r) => array_column($r['monitors'], 'key'), $requests));
