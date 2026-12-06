@@ -20,6 +20,15 @@ final class Constants
     /** Maximum allowed length of a monitor key, in UTF-16 code units as the server counts. */
     public const MAX_MONITOR_KEY_LENGTH = 100;
 
+    /** Most monitors one sync request may carry; the server answers 413 above it. */
+    public const MAX_SYNC_MONITORS = 1000;
+
+    /** Most parts the server accepts in one reconcile. */
+    public const MAX_SYNC_PARTS = 100;
+
+    /** Parts share the per-key rate limit; a sync waits at most this many seconds in total on 429s. */
+    public const MAX_SYNC_RETRY_WAIT_SECONDS = 120;
+
     /** Environment variable for the API key. */
     public const API_KEY_ENV_VAR = 'CRONRADAR_API_KEY';
 
