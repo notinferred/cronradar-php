@@ -20,7 +20,7 @@ The SDK reads its API key from the `CRONRADAR_API_KEY` environment variable.
 export CRONRADAR_API_KEY=ck_app_xxxxxxxxxxxxxxxxxxxx
 ```
 
-Or in `.env`:
+A framework may load the variable from `.env`. Plain PHP reads the process environment directly.
 
 ```dotenv
 CRONRADAR_API_KEY=ck_app_xxxxxxxxxxxxxxxxxxxx
@@ -30,7 +30,7 @@ Get the API key from the CronRadar dashboard at [app.cronradar.com](https://app.
 
 Create a separate CronRadar application and API key for production, staging, and development. Store the key in the deployment platform's secret manager; never commit it, print it, or reuse a production key outside production.
 
-The SDK does not require explicit initialization. The first call reads the env var; if it's missing, the SDK logs a single warning to `error_log` and silently no-ops every subsequent call (per the "never break a user's job" guarantee).
+No initialization is required. Frameworks with cached settings can supply an application key once with `CronRadar::configure($key)`. Use `CronRadar::configure(null)` to return to the process environment. Keep each worker scoped to one application.
 
 ## Quickstart
 
@@ -70,9 +70,9 @@ $result = $backupJob();
 
 The wrapper:
 
-- Calls `startJob` before invoking your callable
+- Creates a run ID and sends it with both the start and the terminal report, including when runs overlap
 - Calls `completeJob` if it returns
-- Calls `failJob` with the exception message if it throws
+- Reports a generic failure if it throws, keeping exception details local
 - Re-throws the original exception so your error handlers run normally
 - Auto-registers the monitor on first run if `schedule` is provided
 
@@ -87,12 +87,22 @@ try {
     runBackup();
     CronRadar::completeJob('daily-backup');
 } catch (\Throwable $e) {
-    CronRadar::failJob('daily-backup', $e->getMessage());
+    CronRadar::failJob('daily-backup', 'Backup failed');
     throw $e;   // always re-throw — monitoring observes, never alters behavior
 }
 ```
 
 ## Reference
+
+### Verify a connection
+
+```php
+if (!CronRadar::checkConnection()) {
+    exit(1);
+}
+```
+
+This read-only check validates the key and registry response without changing any monitors. Use `CronRadar::heartbeat('daily-backup', '0 2 * * *')` when you need a boolean indicating whether a specific completion was acknowledged without a warning. A heartbeat records a run. Use it only when the work completed.
 
 ### `CronRadar::monitor(string $monitorKey, ?string $schedule = null): void`
 
@@ -108,11 +118,11 @@ CronRadar::monitor('daily-backup', '0 2 * * *');
 | `$monitorKey` | `string` | yes | Monitor key. Lowercase, kebab/snake/dot-case. At most 100 characters, counted in UTF-16 code units as the server counts them; a longer key skips the call and logs a warning with `error_log`. |
 | `$schedule` | `?string` | optional | Standard 5-field cron expression. Pass it on every report so a missing or deleted monitor registers again. |
 
-Throws: never. Network errors and 4xx/5xx responses are caught and logged via `error_log`.
+Network errors and non-success responses do not interrupt your job.
 
-Grace period is configured per-monitor on CronRadar (default 60 seconds; set via the dashboard or the `gracePeriod` argument to `syncMonitor`). It's not a per-call argument.
+Set the late-run grace period in the dashboard. It defaults to 60 seconds.
 
-### `CronRadar::startJob(string $key): void`
+### `CronRadar::startJob(string $key, ?string $schedule = null, ?string $runId = null): void`
 
 Records that a job has begun executing.
 
@@ -122,7 +132,7 @@ CronRadar::startJob('daily-backup');
 
 Used in conjunction with `completeJob` or `failJob` to measure duration and detect hung jobs.
 
-### `CronRadar::completeJob(string $key): void`
+### `CronRadar::completeJob(string $key, ?string $runId = null): void`
 
 Records successful completion.
 
@@ -132,7 +142,7 @@ CronRadar::completeJob('daily-backup');
 
 Pair with a prior `startJob($key)` to record duration in the dashboard.
 
-### `CronRadar::failJob(string $key, ?string $message = null): void`
+### `CronRadar::failJob(string $key, ?string $message = null, ?string $runId = null): void`
 
 Records explicit failure.
 
@@ -186,32 +196,18 @@ Used internally by extensions; rarely needed in application code.
 | Environment variable | Required | Default | Purpose |
 |---|---|---|---|
 | `CRONRADAR_API_KEY` | yes | — | API key from the CronRadar dashboard. Format `ck_app_xxxxx`. |
-| `CRONRADAR_DEBUG` | no | `false` | Set to `true` to log every request and error via `error_log`. |
 
 The base URL (`https://cron.life`), HTTP timeout (5 seconds), and default grace period (60 seconds) are constants in `src/Constants.php`. To customize them, fork the SDK or open an issue for a configurable hook.
 
 ## Error handling
 
-The SDK upholds two hard guarantees:
+The SDK uses Basic authentication for check-ins and keeps the key out of request URLs. Network errors leave the job running. Missing credentials skip reporting and can produce a diagnostic in `error_log`. A wrapped callable receives its original arguments, returns its original value and rethrows its original exception on failure.
 
-1. **Never throws to user code.** Network errors, timeouts, 4xx/5xx responses, malformed payloads — all caught and logged via `error_log`. A failing CronRadar API must not break a user's cron job.
-2. **Re-throws user-job exceptions.** When using `wrap`, the original exception from your callable always propagates. Monitoring observes; it does not change behavior.
-
-What this looks like at runtime:
-
-| Situation | SDK behavior | Your code |
-|---|---|---|
-| Network unreachable | Logs to error_log; returns | Continues normally |
-| 5-second timeout | Logs to error_log; returns | Continues normally |
-| 401 Unauthorized | Logs to error_log; returns | Continues normally |
-| Wrapped callable throws | Records `failJob`; re-throws | Receives the original exception |
-| `CRONRADAR_API_KEY` missing | Logs once per process; subsequent calls no-op | Continues normally |
-
-If you need to know whether a ping succeeded — for example, in tests — every static method returns `void` either way; success is silent. Set `CRONRADAR_DEBUG=true` to log every request and error via `error_log`.
+For retries or overlapping runs, pass the same optional `runId` to `startJob` and `completeJob` or `failJob` for one run. The wrapper generates this ID automatically.
 
 ## Troubleshooting
 
-### `401 Unauthorized` in error_log
+### The connection check failed
 
 Your `CRONRADAR_API_KEY` is wrong or missing. Verify:
 
@@ -242,19 +238,19 @@ CronRadar uses the standard 5-field POSIX cron format: `minute hour day-of-month
 
 Three things to check, in order:
 
-1. **API key** — see "401 Unauthorized" above.
+1. **API key** — use the connection check above.
 2. **Network** — outbound HTTPS to `https://cron.life` may be blocked by firewall.
 3. **Process termination** — short-lived CLI scripts using fire-and-forget transports may exit before the HTTP request completes. The default transport is synchronous so this is uncommon.
 
 ### I want to see what the SDK is doing in development
 
-By default the SDK is silent. To trace every request and error:
+Run a read-only check beside your Composer installation.
 
 ```bash
-CRONRADAR_DEBUG=true php my_job.php
+php -r 'require "vendor/autoload.php"; exit(CronRadar\CronRadar::checkConnection() ? 0 : 1);'
 ```
 
-If `CRONRADAR_API_KEY` is unset entirely, the SDK no-ops every call without logging.
+Leave `CRONRADAR_API_KEY` unset in tests to skip reporting.
 
 ## Verification
 

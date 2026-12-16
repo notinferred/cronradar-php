@@ -8,44 +8,64 @@ namespace CronRadar;
  */
 class CronRadar
 {
-    /**
-     * Monitor a job execution by recording it in CronRadar.
-     * Optionally provide schedule for self-healing (auto-registration on 404).
-     *
-     * @param string $monitorKey The monitor key identifying your job
-     * @param string|null $schedule Optional cron schedule for auto-registration if monitor doesn't exist
-     * @return void
-     */
-    public static function monitor(string $monitorKey, ?string $schedule = null): void
+    private static ?string $configuredKey = null;
+
+    /** Frameworks with cached configuration can supply the key once at boot. */
+    public static function configure(?string $apiKey): void
+    {
+        self::$configuredKey = $apiKey;
+    }
+
+    private static function apiKey(): string
+    {
+        return self::$configuredKey ?? (getenv(Constants::API_KEY_ENV_VAR) ?: '');
+    }
+
+    /** Verify a reporting key without sending a heartbeat or changing any job. */
+    public static function checkConnection(): bool
     {
         try {
-            if (!Constants::isValidMonitorKey($monitorKey)) {
-                return;
-            }
-
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
-            if (empty($apiKey)) {
-                error_log("[CronRadar] Warning: CRONRADAR_API_KEY environment variable not set. Monitor '{$monitorKey}' will not be tracked.");
-                return;
-            }
-
-            // Try to ping
-            $response = self::sendPingInternal($monitorKey, $apiKey);
-
-            // Self-healing: if monitor doesn't exist and schedule provided, create it
-            if ($response && $response['status'] === 404 && !empty($schedule)) {
-                error_log("[CronRadar] Monitor '{$monitorKey}' not found. Auto-registering with schedule '{$schedule}'...");
-
-                $source = self::detectSource();
-                self::syncMonitor($monitorKey, $schedule, $source);
-
-                // Retry ping
-                self::sendPingInternal($monitorKey, $apiKey);
-            }
+            $key = self::apiKey();
+            if ($key === '') return false;
+            $response = static::get('/api/v1/sync/status', $key);
+            if (($response['status'] ?? 0) !== 200) return false;
+            $data = json_decode($response['body'], true, 32, JSON_THROW_ON_ERROR);
+            return is_string($data['applicationId'] ?? null) && $data['applicationId'] !== ''
+                && is_array($data['monitors'] ?? null)
+                && count($data['monitors']) === ($data['totalMonitors'] ?? null);
         } catch (\Throwable $e) {
-            // Never throw - protect user's job execution
-            // Optionally log for debugging
-            error_log("[CronRadar] Error during ping: {$e->getMessage()}");
+            return false;
+        }
+    }
+
+    /** Report completion. A missing monitor can be registered from its schedule. */
+    public static function monitor(string $monitorKey, ?string $schedule = null): void
+    {
+        self::heartbeat($monitorKey, $schedule);
+    }
+
+    /** A check-in is confirmed only when the service acknowledges this monitor. */
+    public static function heartbeat(string $monitorKey, ?string $schedule = null): bool
+    {
+        try {
+            if (!Constants::isValidMonitorKey($monitorKey)) return false;
+            $apiKey = self::apiKey();
+            if ($apiKey === '') {
+                error_log('[CronRadar] Set CRONRADAR_API_KEY before reporting.');
+                return false;
+            }
+            $path = '/api/v1/ping/' . rawurlencode($monitorKey);
+            $response = static::get($path, $apiKey);
+            if (($response['status'] ?? 0) === 404 && !empty($schedule)) {
+                self::syncMonitor($monitorKey, $schedule, self::detectSource());
+                $response = static::get($path, $apiKey);
+            }
+            if (($response['status'] ?? 0) !== 200) return false;
+            $body = json_decode($response['body'], true, 32, JSON_THROW_ON_ERROR);
+            return ($body['status'] ?? null) === 'ok' && ($body['monitor'] ?? null) === $monitorKey
+                && empty($body['warning']);
+        } catch (\Throwable $e) {
+            return false;
         }
     }
 
@@ -57,17 +77,17 @@ class CronRadar
      * @param string|null $schedule Optional cron schedule for auto-registration
      * @return void
      */
-    public static function startJob(string $monitorKey, ?string $schedule = null): void
+    public static function startJob(string $monitorKey, ?string $schedule = null, ?string $runId = null): void
     {
         try {
             if (!Constants::isValidMonitorKey($monitorKey)) {
                 return;
             }
 
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
+            $apiKey = self::apiKey();
             if (empty($apiKey)) return;
 
-            self::sendLifecyclePing($monitorKey, 'start', $apiKey, $schedule);
+            self::sendLifecyclePing($monitorKey, 'start', $apiKey, $schedule, null, $runId);
         } catch (\Throwable $e) {
             error_log("[CronRadar] Error during startJob: {$e->getMessage()}");
         }
@@ -80,17 +100,17 @@ class CronRadar
      * @param string $monitorKey The monitor key identifying your job
      * @return void
      */
-    public static function completeJob(string $monitorKey): void
+    public static function completeJob(string $monitorKey, ?string $runId = null): void
     {
         try {
             if (!Constants::isValidMonitorKey($monitorKey)) {
                 return;
             }
 
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
+            $apiKey = self::apiKey();
             if (empty($apiKey)) return;
 
-            self::sendLifecyclePing($monitorKey, 'complete', $apiKey);
+            self::sendLifecyclePing($monitorKey, 'complete', $apiKey, null, null, $runId);
         } catch (\Throwable $e) {
             error_log("[CronRadar] Error during completeJob: {$e->getMessage()}");
         }
@@ -104,17 +124,17 @@ class CronRadar
      * @param string|null $message Optional failure message for debugging
      * @return void
      */
-    public static function failJob(string $monitorKey, ?string $message = null): void
+    public static function failJob(string $monitorKey, ?string $message = null, ?string $runId = null): void
     {
         try {
             if (!Constants::isValidMonitorKey($monitorKey)) {
                 return;
             }
 
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
+            $apiKey = self::apiKey();
             if (empty($apiKey)) return;
 
-            self::sendLifecyclePing($monitorKey, 'fail', $apiKey, null, $message);
+            self::sendLifecyclePing($monitorKey, 'fail', $apiKey, null, $message, $runId);
         } catch (\Throwable $e) {
             error_log("[CronRadar] Error during failJob: {$e->getMessage()}");
         }
@@ -136,13 +156,18 @@ class CronRadar
     public static function wrap(string $monitorKey, callable $func, ?string $schedule = null): callable
     {
         return function(...$args) use ($monitorKey, $func, $schedule) {
-            self::startJob($monitorKey, $schedule);
+            try {
+                $runId = bin2hex(random_bytes(16));
+            } catch (\Throwable $e) {
+                $runId = null;
+            }
+            self::startJob($monitorKey, $schedule, $runId);
             try {
                 $result = $func(...$args);
-                self::completeJob($monitorKey);
+                self::completeJob($monitorKey, $runId);
                 return $result;
             } catch (\Throwable $e) {
-                self::failJob($monitorKey, $e->getMessage());
+                self::failJob($monitorKey, 'Job threw an exception', $runId);
                 throw $e; // Re-throw to preserve original behavior
             }
         };
@@ -169,7 +194,7 @@ class CronRadar
                 return;
             }
 
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
+            $apiKey = self::apiKey();
             if (empty($apiKey)) {
                 error_log("[CronRadar] Warning: CRONRADAR_API_KEY environment variable not set. Monitor '{$monitorKey}' will not be synced.");
                 return;
@@ -259,7 +284,7 @@ class CronRadar
             }
 
             $count = count($payloadMonitors);
-            $apiKey = getenv(Constants::API_KEY_ENV_VAR) ?: '';
+            $apiKey = self::apiKey();
             if (empty($apiKey)) {
                 error_log("[CronRadar] Warning: CRONRADAR_API_KEY environment variable not set. {$count} monitor(s) will not be synced.");
                 return false;
@@ -282,7 +307,7 @@ class CronRadar
             foreach ($chunks as $index => $chunk) {
                 $syncRequest = [
                     'source' => $source,
-                    'version' => $version ?? '0.1.0',
+                    'version' => $version ?? '0.1.4',
                     'mode' => 'reconcile',
                     'monitors' => $chunk,
                 ];
@@ -356,21 +381,14 @@ class CronRadar
         sleep($seconds);
     }
 
-    /**
-     * Send ping internally
-     *
-     * @param string $monitorKey
-     * @param string $apiKey
-     * @return array|null
-     */
-    private static function sendPingInternal(string $monitorKey, string $apiKey): ?array
+    /** Read a fixed API route, keeping authorization out of request URLs. */
+    protected static function get(string $path, string $apiKey): ?array
     {
         try {
-            // URL-based auth: /api/v1/ping/{monitorKey}/{apiKey}
-            $url = Constants::BASE_URL . '/api/v1/ping/' . urlencode($monitorKey) . '/' . urlencode($apiKey);
-
+            $url = Constants::BASE_URL . $path;
             $ch = curl_init($url);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: Basic ' . base64_encode($apiKey . ':')]);
             curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
             curl_setopt($ch, CURLOPT_TIMEOUT, Constants::DEFAULT_TIMEOUT_SECONDS);
 
@@ -398,14 +416,17 @@ class CronRadar
         string $endpoint,
         string $apiKey,
         ?string $schedule = null,
-        ?string $message = null
+        ?string $message = null,
+        ?string $runId = null
     ): void {
         try {
-            // URL-based auth: /api/v1/ping/{monitorKey}/{apiKey}/{endpoint}
-            $url = Constants::BASE_URL . '/api/v1/ping/' . urlencode($monitorKey) . '/' . urlencode($apiKey) . '/' . $endpoint;
+            $url = Constants::BASE_URL . '/api/v1/ping/' . rawurlencode($monitorKey) . '/' . $endpoint;
 
             // Add query parameters
             $params = [];
+            if ($runId !== null && $runId !== '') {
+                $params[] = 'run_id=' . rawurlencode($runId);
+            }
             if (!empty($schedule)) {
                 $params[] = 'schedule=' . urlencode($schedule);
             }
@@ -419,6 +440,7 @@ class CronRadar
 
             $ch = curl_init($url);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: Basic ' . base64_encode($apiKey . ':')]);
             curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
             curl_setopt($ch, CURLOPT_TIMEOUT, Constants::DEFAULT_TIMEOUT_SECONDS);
 
