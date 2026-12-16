@@ -174,7 +174,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('generateReadableName');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, 'check-overdue-pings');
 
@@ -188,7 +187,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('generateReadableName');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, 'check_overdue_pings');
 
@@ -202,7 +200,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('generateReadableName');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, 'CheckOverduePings');
 
@@ -217,7 +214,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('generateReadableName');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, '');
 
@@ -231,7 +227,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('generateReadableName');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, 'backup');
 
@@ -245,7 +240,6 @@ class CronRadarTest extends TestCase
     {
         $reflection = new \ReflectionClass(CronRadar::class);
         $method = $reflection->getMethod('detectSource');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null);
 
